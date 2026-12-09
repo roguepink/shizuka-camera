@@ -202,6 +202,7 @@
   <button id="steadyBtn" class="chip" type="button" aria-pressed="false">✋ ぶれ防止</button>
   <button id="burstBtn" class="chip" type="button" aria-pressed="false">⏩ 連写</button>
   <button id="stampBtn" class="chip" type="button" aria-pressed="false">📅 日付</button>
+  <button id="autoBtn" class="chip" type="button" aria-pressed="false">💾 すぐ保存</button>
 </div>
 <div id="shapeMenu" hidden><div class="box" role="menu" aria-label="写真の形"></div></div>
 <div id="stampMenu" hidden><div class="box" role="menu" aria-label="日付の入れ方"></div></div>
@@ -299,7 +300,7 @@
   // 写真の形(ふつう=カメラのまま、ワイド=16:9、正方形)・タイマー・ぶれ防止
   // normal = カメラのまま(たいてい 4:3)。full = 画面いっぱい(見えているとおりに撮る)
   var SHAPES = { normal: { r: 0 }, wide: { r: 16 / 9 }, square: { r: 1 }, full: { r: 'screen' } };
-  var shape = 'normal', timerSec = 0, steady = false, burstOn = false, stampOn = false;
+  var shape = 'normal', timerSec = 0, steady = false, burstOn = false, stampOn = false, autoOn = false;
   var stampColor = 'orange', stampTime = true, stampPos = 'r', stampDay = 'none';
   var STAMP_FONTS = { digital: ['デジタル', 'SZ Digital'], maru: ['丸い字', 'SZ Maru'], mincho: ['明朝', 'SZ Mincho'], tegaki: ['手書き', 'SZ Tegaki'] };
   var stampFont = 'digital';
@@ -526,6 +527,8 @@
     big.toBlob(function (full) {
       big.width = big.height = 0;
       if (!full) return fail('うまく撮れませんでした');
+      // 「すぐ保存」(iPhone の1枚撮り): 共有の画面をすぐ開けるように、写真を先にファイルにしておく
+      if (autoOn && !direct && !quiet) fileCache[t] = new File([full], fname(t), { type: 'image/jpeg' });
       small.toBlob(function (thumb) {
         var rec = { id: t, t: t, w: sw, h: sh, thumb: thumb, saved: false };
         tx(['photos', 'full'], 'readwrite', function (x) {
@@ -534,6 +537,7 @@
         }).then(function () {
           pending--;
           photos.push(rec); photos.sort(function (a, b) { return b.t - a.t; }); refreshThumb();
+          if (autoOn) autoAfter(rec, quiet);
         }, function () { fail('しまう場所がいっぱいです。保存して消してください'); });
       }, 'image/jpeg', 0.8);
     }, 'image/jpeg', 0.92);
@@ -602,6 +606,7 @@
     if (!bursting) return;
     bursting = false; clearTimeout(burstTm); $('shutter').classList.remove('burst'); hideCd();
     if (!silent && burstN) toast('連写 ' + burstN + '枚 撮りました');
+    if (silent) burstRecs = []; else flushBurst();
   }
 
   function urlOf(p) { if (!urls[p.id]) urls[p.id] = URL.createObjectURL(p.thumb); return urls[p.id]; }
@@ -679,14 +684,14 @@
   }
   function preload(list) { list.forEach(function (p) { loadFile(p).catch(function () {}); }); }
   function forget(list) { list.forEach(function (p) { delete fileCache[p.id]; }); }
-  function saveList(list) {
+  function saveList(list, quick) {
     if (direct) return saveOneByOne(list);
     var files = list.map(function (p) { return fileCache[p.id]; });
     var go;
-    if (files.every(Boolean)) go = shareFiles(files);          // 準備ずみ → 押した瞬間に開く
+    if (files.every(Boolean)) go = shareFiles(files, false, quick);          // 準備ずみ → 押した瞬間に開く
     else go = Promise.all(list.map(loadFile)).then(function (fs) {
       return new Promise(function (res) {
-        ask((fs.length > 1 ? fs.length + '枚の' : '') + '写真の準備ができました。「保存する」を押してください。', function () { res(shareFiles(fs)); }, '保存する', 'やめる', function () { res(false); });
+        ask((fs.length > 1 ? fs.length + '枚の' : '') + '写真の準備ができました。「保存する」を押してください。', function () { res(shareFiles(fs, false, quick)); }, '保存する', 'やめる', function () { res(false); });
       });
     });
     return go.then(function (ok) {
@@ -738,16 +743,16 @@
     });
   }
   // 押した瞬間に呼ぶこと(この中で待たない)
-  function shareFiles(files, again) {
+  function shareFiles(files, again, quick) {
     var canShare = false;
     try { canShare = !!(navigator.share && navigator.canShare && navigator.canShare({ files: files })); } catch (e) {}
     if (!canShare) return Promise.resolve(isIOS ? longPressHelp() : download(files));
     if (isIOS) toast('出てきた画面で「' + (files.length > 1 ? files.length + '枚の画像を保存' : '画像を保存') + '」を押してください');
     // スマホによっては、保存せずに戻っても「できた」と返ってくる。だから、本人に聞いてから「保存ずみ」にする
-    return navigator.share({ files: files }).then(function () { return askSaved(files.length); }, function (e) {
+    return navigator.share({ files: files }).then(function () { return quick ? true : askSaved(files.length); }, function (e) {
       if (e && e.name === 'AbortError') return false;              // 自分でやめた
       if (!again) return new Promise(function (res) {               // 断られた → もう一度押してもらう
-        ask('もう一度「保存する」を押してください。', function () { res(shareFiles(files, true)); }, '保存する', 'やめる', function () { res(false); });
+        ask('もう一度「保存する」を押してください。', function () { res(shareFiles(files, true, quick)); }, '保存する', 'やめる', function () { res(false); });
       });
       return isIOS ? longPressHelp() : download(files);
     });
@@ -858,6 +863,61 @@
     $('shutter').classList.toggle('burstOn', v);
     $('shutter').setAttribute('aria-label', v ? '撮る(長押しで連写)' : '撮る');
   }
+  // ---------- すぐ保存(2026-12-09 ノブさん) ----------
+  // Android: 撮るたびに、うしろで1枚ずつ本体の「ダウンロード」へ入れる(連写もそのまま使える)
+  // iPhone : 1枚撮りは、撮ってすぐ共有の画面(画像を保存)を出す。連写は、撮っている間は出さず、終わってから1回だけ(何枚でもまとめて)
+  var burstRecs = [], aQ = [], aRun = false, autoBusy = false, autoWait = [];
+  function setAuto(v) {
+    autoOn = v; var b = $('autoBtn'); b.classList.toggle('on', v); b.setAttribute('aria-pressed', v); store('autosave', v ? '1' : '0');
+  }
+  function autoAfter(rec, quiet) {
+    if (direct) { aQ.push(rec); if (!aRun) { aRun = true; aNext(0); } return; }
+    if (quiet) { burstRecs.push(rec); flushBurst(); return; }
+    autoShare([rec], true);
+  }
+  function aNext(done) {
+    var p = aQ.shift();
+    if (!p) { aRun = false; if (done) toast(done > 1 ? done + '枚 本体に保存しました' : '本体の「ダウンロード」に保存しました'); return; }
+    loadFile(p).then(function (f) {
+      dlOne(f); p.saved = true; forget([p]);
+      return tx(['photos'], 'readwrite', function (x) { x.objectStore('photos').put(p); });
+    }).then(function () {
+      if (aQ.length) toast('💾 保存しています(あと ' + aQ.length + '枚)');
+      setTimeout(function () { aNext(done + 1); }, aQ.length ? 600 : 0);
+    }, function () { aRun = false; aQ = []; toast('保存できませんでした。一覧から保存してください'); });
+  }
+  // 連写が終わって、撮り終わりの写真もそろったら、1回だけ保存の画面を出す
+  function flushBurst() {
+    if (bursting || pending > 0 || !burstRecs.length) return;
+    var list = burstRecs; burstRecs = [];
+    list.sort(function (a, b) { return a.t - b.t; });
+    autoShare(list, false);
+  }
+  function autoShare(list, single) {
+    if (autoBusy) { autoWait = autoWait.concat(list); return; }       // 前の共有の画面がまだ開いている
+    autoBusy = true;
+    saveList(list, single).then(function () { autoDone(); }, function () { autoDone(); });
+  }
+  function autoDone() {
+    autoBusy = false;
+    if (!autoWait.length) return;
+    var list = autoWait; autoWait = [];
+    Promise.all(list.map(loadFile)).then(function (fs) {            // 画面をさわってもらってから開く(開かせてもらえる決まり)
+      autoBusy = true;
+      ask(fs.length + '枚、たまりました。「保存する」を押してください。', function () {
+        shareFiles(fs).then(function (ok) {
+          autoBusy = false;
+          if (ok) { list.forEach(function (p) { p.saved = true; }); forget(list); tx(['photos'], 'readwrite', function (x) { list.forEach(function (p) { x.objectStore('photos').put(p); }); }); }
+          autoDone();
+        });
+      }, '保存する', 'あとで', function () { autoBusy = false; toast('一覧から、あとで保存できます'); });
+    });
+  }
+  $('autoBtn').onclick = function () {
+    setAuto(!autoOn);
+    toast(autoOn ? (direct ? 'すぐ保存オン: 本体に自動で入ります' : 'すぐ保存オン(連写は最後に1回)') : 'すぐ保存オフ');
+    this.blur();
+  };
   function setStamp(v) {
     stampOn = v; var b = $('stampBtn'); b.classList.toggle('on', v); b.setAttribute('aria-pressed', v); store('stamp', v ? '1' : '0');
     layoutFrame();
@@ -1045,6 +1105,7 @@
   document.addEventListener('fullscreenchange', layoutFrame);
   setSteady(store('steady') === '1');
   setBurst(store('burst') === '1');
+  setAuto(store('autosave') === '1');
   if (STAMP_COLORS[store('stampColor')]) stampColor = store('stampColor');
   stampTime = store('stampTime') !== '0';
   stampPos = store('stampPos') === 'l' ? 'l' : 'r';
